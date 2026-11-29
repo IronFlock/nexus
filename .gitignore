@@ -24,3 +24,10 @@ nexusd/nexusd
 .vscode
 
 .claude
+
+# Share only the development rule from the Claude configuration.
+!/.claude/
+/.claude/*
+!/.claude/rules/
+/.claude/rules/*
+!/.claude/rules/ironflock.md
