@@ -1187,6 +1187,62 @@ func TestCallerIdentification(t *testing.T) {
 	require.Equal(t, callerID, id, "Did not get expected caller ID. Invocation.Details")
 }
 
+// TestCallTraceForwarded pins what the callee sees of the CALL options: the
+// trace, when it is a dictionary, and no other option the router does not use.
+func TestCallTraceForwarded(t *testing.T) {
+	trace := wamp.Dict{"conversation_id": "c-1", "agent": "helper", "account_id": "a-1"}
+
+	for name, tc := range map[string]struct {
+		options wamp.Dict
+		want    any // the trace in the INVOCATION details, nil for none
+	}{
+		"dictionary":            {wamp.Dict{wamp.OptTrace: trace}, trace},
+		"plain map":             {wamp.Dict{wamp.OptTrace: map[string]any{"agent": "helper"}}, wamp.Dict{"agent": "helper"}},
+		"nested":                {wamp.Dict{wamp.OptTrace: wamp.Dict{"a": wamp.Dict{"b": 1}}}, wamp.Dict{"a": wamp.Dict{"b": 1}}},
+		"null value":            {wamp.Dict{wamp.OptTrace: wamp.Dict{"account_id": nil}}, wamp.Dict{"account_id": nil}},
+		"no options":            {nil, nil},
+		"null":                  {wamp.Dict{wamp.OptTrace: nil}, nil},
+		"text":                  {wamp.Dict{wamp.OptTrace: "c-1"}, nil},
+		"number":                {wamp.Dict{wamp.OptTrace: 7}, nil},
+		"list":                  {wamp.Dict{wamp.OptTrace: wamp.List{trace}}, nil},
+		"other unknown options": {wamp.Dict{"x_other": trace, "trace": trace}, nil},
+		"other spellings": {wamp.Dict{
+			"X_IRONFLOCK_TRACE":     trace,
+			"X_Ironflock_Trace":     trace,
+			" x_ironflock_trace":    trace,
+			"x_ironflock_trace ":    trace,
+			"x-ironflock-trace":     trace,
+			"_x_ironflock_trace":    trace,
+			"x_ironflock_trace\x00": trace,
+		}, nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dealer, metaClient := newTestDealer(t)
+			callee := newTestPeer()
+			calleeSess := wamp.NewSession(callee, 1, nil, nil)
+			dealer.Register(calleeSess, &wamp.Register{
+				Request: 1, Procedure: testProcedure, Options: wamp.Dict{wamp.OptMatch: wamp.MatchExact},
+			})
+			_, ok := (<-callee.Recv()).(*wamp.Registered)
+			require.True(t, ok, "expected REGISTERED")
+			checkMetaReg(t, metaClient, calleeSess.ID)
+			checkMetaReg(t, metaClient, calleeSess.ID)
+
+			dealer.Call(wamp.NewSession(newTestPeer(), 2, nil, nil), &wamp.Call{
+				Request: 2, Procedure: testProcedure, Options: tc.options,
+			})
+			inv, ok := (<-callee.Recv()).(*wamp.Invocation)
+			require.True(t, ok, "expected INVOCATION")
+
+			want := wamp.Dict{wamp.OptProgress: false}
+			if tc.want != nil {
+				want[wamp.OptTrace] = tc.want
+			}
+			require.Equal(t, want, inv.Details)
+		})
+	}
+}
+
 func TestWrongYielder(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		dealer := newDealer(logger, false, true, debug, nil)

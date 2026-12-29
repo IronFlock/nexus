@@ -47,6 +47,18 @@ func (s *JSONSerializer) Serialize(msg wamp.Message) ([]byte, error) {
 
 // Deserialize decodes a json payload into a Message.
 func (s *JSONSerializer) Deserialize(data []byte) (wamp.Message, error) {
+	return s.DeserializeLimit(data, 0)
+}
+
+// DeserializeLimit is Deserialize with a limit on the number of values. See
+// LimitedDeserializer.
+func (s *JSONSerializer) DeserializeLimit(data []byte, maxValues int) (wamp.Message, error) {
+	// Each value takes at least one byte, so a short message needs no check.
+	if maxValues > 0 && len(data) > maxValues {
+		if _, err := checkJSON(data, maxValues); err != nil {
+			return nil, err
+		}
+	}
 	var v []any
 	err := codec.NewDecoderBytes(data, jh).Decode(&v)
 	if err != nil {

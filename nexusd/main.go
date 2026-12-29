@@ -140,6 +140,7 @@ func main() {
 			wss.OutQueueSize = conf.WebSocket.OutQueueSize
 			logger.Printf("Websocket outbound queue size: %d", wss.OutQueueSize)
 		}
+		wss.RecvLimit = conf.WebSocket.MaxMsgLen
 		var closer io.Closer
 		var sockDesc string
 		if conf.WebSocket.CertFile != "" && conf.WebSocket.KeyFile != "" {

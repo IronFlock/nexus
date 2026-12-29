@@ -423,3 +423,177 @@ func TestPeerDescription(t *testing.T) {
 	got := peerDescription(addrMockConn{addr: tcp}, wamp.Dict{"auth": wamp.Dict{"request": req}})
 	require.Equal(t, "10.0.0.7:4321 forwarded-for 203.0.113.9, 10.1.1.1", got)
 }
+
+// connectWS connects a client to s and returns its connection.
+func connectWS(t *testing.T, s *WebsocketServer) *websocket.Conn {
+	t.Helper()
+	srv := httptest.NewServer(s)
+	t.Cleanup(srv.Close)
+	dialer := websocket.Dialer{Subprotocols: []string{jsonWebsocketProtocol}}
+	conn, rsp, err := dialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http"), nil)
+	require.NoError(t, err)
+	_ = rsp.Body.Close()
+	t.Cleanup(func() { conn.Close() })
+	_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+	return conn
+}
+
+// helloOfSize returns a HELLO of exactly size bytes, padded in its details.
+func helloOfSize(t *testing.T, size int) []byte {
+	t.Helper()
+	const format = `[1,"` + string(testRealm) + `",{"roles":{"publisher":{}},"pad":"%s"}]`
+	pad := size - len(fmt.Sprintf(format, ""))
+	require.GreaterOrEqual(t, pad, 0)
+	return fmt.Appendf(nil, format, strings.Repeat("x", pad))
+}
+
+// publishOfSize returns an acknowledged PUBLISH of exactly size bytes.
+func publishOfSize(t *testing.T, size int) []byte {
+	t.Helper()
+	const format = `[16,1,{"acknowledge":true},"some.topic",["%s"]]`
+	pad := size - len(fmt.Sprintf(format, ""))
+	require.GreaterOrEqual(t, pad, 0)
+	return fmt.Appendf(nil, format, strings.Repeat("x", pad))
+}
+
+func requireMessage(t *testing.T, conn *websocket.Conn, prefix string) {
+	t.Helper()
+	_, b, err := conn.ReadMessage()
+	require.NoError(t, err)
+	require.True(t, strings.HasPrefix(string(b), prefix), "got: %.80s", b)
+}
+
+// Without the option the server takes a message of any size.
+func TestWSRecvLimitDefault(t *testing.T) {
+	r, err := NewRouter(routerConfig, nil)
+	require.NoError(t, err)
+	defer r.Close()
+
+	conn := connectWS(t, NewWebsocketServer(r))
+	require.NoError(t, conn.WriteMessage(websocket.TextMessage, helloOfSize(t, 1<<20)))
+	requireMessage(t, conn, "[2,") // WELCOME
+	require.NoError(t, conn.WriteMessage(websocket.TextMessage, publishOfSize(t, 20<<20)))
+	requireMessage(t, conn, "[17,") // PUBLISHED
+}
+
+func TestWSRecvLimit(t *testing.T) {
+	const recvLimit, handshakeLimit = 100000, 1000
+
+	type exceeded struct {
+		path string
+		err  transport.RecvLimitError
+	}
+	newServer := func(t *testing.T) (*WebsocketServer, chan exceeded) {
+		r, err := NewRouter(routerConfig, nil)
+		require.NoError(t, err)
+		t.Cleanup(r.Close)
+		s := NewWebsocketServer(r)
+		s.RecvLimit = recvLimit
+		s.HandshakeRecvLimit = handshakeLimit
+		calls := make(chan exceeded, 2)
+		s.RecvLimitExceeded = func(r *http.Request, err transport.RecvLimitError) { calls <- exceeded{r.URL.Path, err} }
+		return s, calls
+	}
+	requireTooBig := func(t *testing.T, conn *websocket.Conn) {
+		_, _, err := conn.ReadMessage()
+		require.True(t, websocket.IsCloseError(err, websocket.CloseMessageTooBig), "got: %v", err)
+	}
+
+	t.Run("session", func(t *testing.T) {
+		s, calls := newServer(t)
+		conn := connectWS(t, s)
+		require.NoError(t, conn.WriteMessage(websocket.TextMessage, helloOfSize(t, handshakeLimit)))
+		requireMessage(t, conn, "[2,") // WELCOME
+		// The limit of the handshake is gone as soon as WELCOME is here.
+		require.NoError(t, conn.WriteMessage(websocket.TextMessage, publishOfSize(t, recvLimit)))
+		requireMessage(t, conn, "[17,") // PUBLISHED
+		require.Empty(t, calls)
+		require.NoError(t, conn.WriteMessage(websocket.TextMessage, publishOfSize(t, recvLimit+1)))
+		requireTooBig(t, conn)
+		require.Equal(t, exceeded{"/", transport.RecvLimitError{Limit: recvLimit}}, <-calls)
+	})
+	t.Run("handshake", func(t *testing.T) {
+		s, calls := newServer(t)
+		conn := connectWS(t, s)
+		require.NoError(t, conn.WriteMessage(websocket.TextMessage, helloOfSize(t, handshakeLimit+1)))
+		requireTooBig(t, conn)
+		require.Equal(t, exceeded{"/", transport.RecvLimitError{Limit: handshakeLimit}}, <-calls)
+	})
+}
+
+// The number of values in a message is limited on its own, and the limits can
+// depend on the session.
+func TestWSRecvValueLimit(t *testing.T) {
+	// n empty lists as arguments, and 8 values around them.
+	publish := func(n int) []byte {
+		return fmt.Appendf(nil, `[16,1,{"acknowledge":true},"some.topic",[[]%s]]`, strings.Repeat(",[]", n-1))
+	}
+	// The same in HELLO, and 10 values around them.
+	hello := func(n int) []byte {
+		return fmt.Appendf(nil, `[1,"%s",{"roles":{"publisher":{}},"pad":[[]%s]}]`, testRealm, strings.Repeat(",[]", n-1))
+	}
+	const session, handshake, chosen = 1000, 100, 500
+	for _, tt := range []struct {
+		name  string
+		role  string
+		limit int
+	}{
+		{"for every session", "other", session},
+		{"for this session", "anonymous", chosen},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			r, err := NewRouter(routerConfig, nil)
+			require.NoError(t, err)
+			t.Cleanup(r.Close)
+			s := NewWebsocketServer(r)
+			s.RecvValueLimit = session
+			s.HandshakeRecvValueLimit = handshake
+			s.SessionRecvLimits = func(welcome wamp.Dict) transport.RecvLimits {
+				if welcome["authrole"] == tt.role {
+					return transport.RecvLimits{Values: chosen}
+				}
+				return transport.RecvLimits{}
+			}
+			calls := make(chan transport.RecvLimitError, 2)
+			s.RecvLimitExceeded = func(_ *http.Request, err transport.RecvLimitError) { calls <- err }
+
+			refused := func(conn *websocket.Conn, limit int) {
+				t.Helper()
+				_, _, err := conn.ReadMessage()
+				require.True(t, websocket.IsCloseError(err, websocket.CloseMessageTooBig), "got: %v", err)
+				require.Equal(t, transport.RecvLimitError{Limit: limit, Values: true}, <-calls)
+			}
+			conn := connectWS(t, s)
+			require.NoError(t, conn.WriteMessage(websocket.TextMessage, hello(handshake-10)))
+			requireMessage(t, conn, "[2,") // WELCOME
+			require.NoError(t, conn.WriteMessage(websocket.TextMessage, publish(tt.limit-8)))
+			requireMessage(t, conn, "[17,") // PUBLISHED
+			require.NoError(t, conn.WriteMessage(websocket.TextMessage, publish(tt.limit-7)))
+			refused(conn, tt.limit)
+
+			conn = connectWS(t, s)
+			require.NoError(t, conn.WriteMessage(websocket.TextMessage, hello(handshake-9)))
+			refused(conn, handshake)
+		})
+	}
+}
+
+// Without RecvLimitExceeded the server logs a line that names the peer.
+func TestWSRecvLimitLogsPeer(t *testing.T) {
+	logBuf := &lockedBuffer{}
+	r, err := NewRouter(routerConfig, log.New(logBuf, "", 0))
+	require.NoError(t, err)
+	defer r.Close()
+
+	s := NewWebsocketServer(r)
+	s.RecvLimit = 1000
+	conn := connectWS(t, s)
+	require.NoError(t, conn.WriteMessage(websocket.TextMessage, helloOfSize(t, 1001)))
+	_, _, err = conn.ReadMessage()
+	require.Error(t, err)
+	// The line is written after the close frame.
+	require.Eventually(t, func() bool {
+		return strings.Contains(logBuf.String(), "is larger than")
+	}, 2*time.Second, 10*time.Millisecond)
+	require.Regexp(t, `Received message is larger than 1000 bytes, closing \(peer 127\.0\.0\.1:\d+\)`, logBuf.String())
+}

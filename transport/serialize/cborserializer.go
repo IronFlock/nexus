@@ -14,6 +14,9 @@ var ch *codec.CborHandle //nolint:gochecknoglobals
 func init() {
 	ch = &codec.CborHandle{}
 	ch.MapType = reflect.TypeFor[map[string]any]()
+	// If a key occurs twice in a map, decode the second value like any other,
+	// not into the type of the first. See checkCbor.
+	ch.MapValueReset = true
 }
 
 // CBORSerializer is an implementation of Serializer that handles
@@ -41,6 +44,15 @@ func (s *CBORSerializer) Serialize(msg wamp.Message) ([]byte, error) {
 
 // Deserialize decodes a cbor payload into a Message.
 func (s *CBORSerializer) Deserialize(data []byte) (wamp.Message, error) {
+	return s.DeserializeLimit(data, 0)
+}
+
+// DeserializeLimit is Deserialize with a limit on the number of values. See
+// LimitedDeserializer.
+func (s *CBORSerializer) DeserializeLimit(data []byte, maxValues int) (wamp.Message, error) {
+	if _, err := checkCbor(data, maxValues); err != nil {
+		return nil, err
+	}
 	var v []any
 	err := codec.NewDecoderBytes(data, ch).Decode(&v)
 	if err != nil {
@@ -69,5 +81,8 @@ func (s *CBORSerializer) SerializeDataItem(item any) ([]byte, error) {
 
 // DeserializeDataItem decodes a json payload into an object/structure.
 func (s *CBORSerializer) DeserializeDataItem(data []byte, v any) error {
+	if _, err := checkCbor(data, 0); err != nil {
+		return err
+	}
 	return codec.NewDecoderBytes(data, ch).Decode(&v)
 }

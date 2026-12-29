@@ -5,6 +5,7 @@
         "key_file": "",
         "keep_alive": 30,
         "enable_compression": false,
+        "max_msg_len": 0,
         "allow_origins": ["*"]
     },
     "rawsocket": {

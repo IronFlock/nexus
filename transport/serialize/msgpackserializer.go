@@ -69,6 +69,19 @@ func (s *MessagePackSerializer) Serialize(msg wamp.Message) ([]byte, error) {
 
 // Deserialize decodes a msgpack payload into a Message.
 func (s *MessagePackSerializer) Deserialize(data []byte) (wamp.Message, error) {
+	return s.DeserializeLimit(data, 0)
+}
+
+// DeserializeLimit is Deserialize with a limit on the number of values. See
+// LimitedDeserializer.
+func (s *MessagePackSerializer) DeserializeLimit(data []byte, maxValues int) (wamp.Message, error) {
+	// A short message is checked too. The decoder makes room for the number of
+	// values that an array or map says it has, before it finds them missing.
+	if maxValues > 0 {
+		if _, err := checkMsgpack(data, maxValues); err != nil {
+			return nil, err
+		}
+	}
 	var v []any
 	err := codec.NewDecoderBytes(data, mh).Decode(&v)
 	if err != nil {

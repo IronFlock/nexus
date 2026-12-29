@@ -7,6 +7,7 @@ import (
 	"maps"
 	"math/rand"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ironflock/nexus/v3/stdlog"
@@ -124,9 +125,12 @@ type dealer struct {
 	actionChan chan func()
 	stopped    chan struct{}
 	// closing is signaled before actionChan is closed so background
-	// goroutines (e.g. yield-retry workers) can exit cleanly without
+	// goroutines (yield-retry workers, call timers) can exit cleanly without
 	// racing on a send-on-closed-channel panic.
 	closing chan struct{}
+	// background counts these goroutines. Close waits for them before it
+	// closes actionChan. Only the dealer goroutine adds to it.
+	background sync.WaitGroup
 
 	// Generate registration IDs.
 	idGen *wamp.IDGen
@@ -335,7 +339,7 @@ func (d *dealer) EvictRegistration(procedure wamp.URI, match string, ifCreatedBe
 		// Mirror force_reregister (see syncRegister): only a single-policy
 		// registration may be force-evicted; a shared registration is left
 		// intact so a cross-node takeover can never silently drop other callees.
-		if reg != nil && (reg.policy == "" || reg.policy == wamp.InvokeSingle) {
+		if reg != nil && !isSharedPolicy(reg.policy) {
 			if !ifCreatedBefore.IsZero() && !reg.createdAt.Before(ifCreatedBefore) {
 				// Not debug-gated: a skipped eviction is the trace of a raced
 				// takeover and is rare, but essential when reconstructing why
@@ -463,6 +467,7 @@ func (d *dealer) Yield(callee *wamp.Session, msg *wamp.Yield) {
 		invk.pendingYields = append(invk.pendingYields, pendingYield{msg: msg, progress: progress})
 		invk.retrying = true
 		invk.retryDeadline = time.Now().Add(sendResultDeadline)
+		d.background.Add(1)
 		startRetry = true
 		done <- struct{}{}
 	}
@@ -474,7 +479,10 @@ func (d *dealer) Yield(callee *wamp.Session, msg *wamp.Yield) {
 	<-done
 
 	if startRetry {
-		go d.drainPendingYields(callee, invkReqID)
+		go func() {
+			defer d.background.Done()
+			d.drainPendingYields(callee, invkReqID)
+		}()
 	}
 }
 
@@ -603,10 +611,14 @@ func (d *dealer) RemoveSession(sess *wamp.Session) {
 
 // close stops the dealer, letting already queued actions finish.
 func (d *dealer) Close() {
-	// Signal background goroutines (e.g. yield-retry workers) before
-	// closing actionChan, so they exit via the closing channel rather
-	// than racing on a send-on-closed-channel panic.
-	close(d.closing)
+	// Signal background goroutines (yield-retry workers, call timers) and
+	// wait for them before closing actionChan: a send on a closed channel
+	// panics, also when it is one case of a select. The signal is given on
+	// the dealer goroutine, so no action that starts one is still running.
+	d.actionChan <- func() {
+		close(d.closing)
+	}
+	d.background.Wait()
 	close(d.actionChan)
 	<-d.stopped
 	if d.debug {
@@ -619,6 +631,17 @@ func (d *dealer) run() {
 		action()
 	}
 	close(d.stopped)
+}
+
+// isSharedPolicy reports whether an invocation policy lets several callees
+// share one registration. The dealer cannot choose between callees by a policy
+// it does not know, so such a policy allows one callee, like "single".
+func isSharedPolicy(policy string) bool {
+	switch policy {
+	case wamp.InvokeFirst, wamp.InvokeLast, wamp.InvokeRoundRobin, wamp.InvokeRandom:
+		return true
+	}
+	return false
 }
 
 func (d *dealer) syncRegister(callee *wamp.Session, msg *wamp.Register, match, invokePolicy string, disclose, forwardTimeout, forceReregister, wampURI bool) []*wamp.Publish { //nolint:lll
@@ -637,7 +660,7 @@ func (d *dealer) syncRegister(callee *wamp.Session, msg *wamp.Register, match, i
 	// currently held under invoke=single. Evict the prior callee(s), send
 	// them an unsolicited UNREGISTERED, fire meta events, then fall through
 	// to the fresh-registration branch below.
-	if reg != nil && forceReregister && (reg.policy == "" || reg.policy == wamp.InvokeSingle) {
+	if reg != nil && forceReregister && !isSharedPolicy(reg.policy) {
 		metaPubs = append(metaPubs, d.syncEvictRegistration(reg, wampURI)...)
 		reg = nil
 	}
@@ -651,7 +674,7 @@ func (d *dealer) syncRegister(callee *wamp.Session, msg *wamp.Register, match, i
 
 		// Found an existing registration that has an invocation strategy that
 		// only allows a single callee on the given registration.
-		if reg.policy == "" || reg.policy == wamp.InvokeSingle {
+		if !isSharedPolicy(reg.policy) {
 			d.log.Println("REGISTER for already registered procedure",
 				msg.Procedure, "from callee", callee)
 			d.trySend(callee, &wamp.Error{
@@ -996,7 +1019,17 @@ func (d *dealer) syncCall(caller *wamp.Session, msg *wamp.Call) {
 
 			// Every side supports PPT feature. Let's fill PPT options for
 			// callee.
-			pptOptionsToDetails(invk.options, details)
+			if err := pptOptionsToDetails(invk.options, details); err != nil {
+				delete(d.calls, reqID)
+				d.trySend(caller, &wamp.Error{
+					Type:      msg.MessageType(),
+					Request:   msg.Request,
+					Details:   wamp.Dict{},
+					Error:     wamp.ErrInvalidArgument,
+					Arguments: wamp.List{err.Error()},
+				})
+				return
+			}
 		}
 
 		// If the callee has requested disclosure of caller identity when the
@@ -1051,6 +1084,14 @@ func (d *dealer) syncCall(caller *wamp.Session, msg *wamp.Call) {
 			// According to the spec, a router must provide the actual
 			// procedure to the client.
 			details[wamp.OptProcedure] = msg.Procedure
+		}
+
+		// Hand the trace to the callee. This is the only copy of an option the
+		// router itself does not use; every other unknown option ends here.
+		// Anything but a dictionary is dropped, so the callee finds either a
+		// dictionary or nothing.
+		if trace, _ := wamp.AsDict(invk.options[wamp.OptTrace]); trace != nil {
+			details[wamp.OptTrace] = trace
 		}
 
 		// Generate the invocationID now that it is certain that the invocation
@@ -1142,24 +1183,34 @@ func (d *dealer) syncCall(caller *wamp.Session, msg *wamp.Call) {
 	// wamp.error.timeout as the reason URI.
 	if timeout > 0 {
 		// Timer removed if context canceled, call cancelled if timeout.
-		var timerCtx context.Context
-		timerCtx, invk.timerCancel = context.WithTimeout(context.Background(),
+		timerCtx, timerCancel := context.WithTimeout(context.Background(),
 			time.Duration(timeout)*time.Millisecond)
+		invk.timerCancel = timerCancel
 
 		// Start goroutine to cancel pending call on timeout. Works like Cancel
 		// with mode=killnowait, and includes an error message argument "call
 		// timeout"
+		d.background.Add(1)
 		go func() {
-			<-timerCtx.Done()
+			defer d.background.Done()
+			defer timerCancel()
+			select {
+			case <-timerCtx.Done():
+			case <-d.closing:
+				return
+			}
 			if errors.Is(timerCtx.Err(), context.Canceled) {
 				// Timer canceled. Got response from callee, or caller canceled
 				// or ended session.
 				return
 			}
-			d.actionChan <- func() {
+			select {
+			case d.actionChan <- func() {
 				errArgs := wamp.List{"call timeout"}
 				d.syncCancel(caller, &wamp.Cancel{Request: msg.Request},
 					wamp.CancelModeKillNoWait, wamp.ErrTimeout, errArgs)
+			}:
+			case <-d.closing:
 			}
 		}()
 	}
@@ -1376,16 +1427,19 @@ func (d *dealer) syncYield(callee *wamp.Session, msg *wamp.Yield, progress, canR
 			return false
 		}
 
-		// Every side supports PPT feature. Fill PPT options for callee.
-		details[wamp.OptPPTScheme] = pptScheme
-		if val, ok := msg.Options[wamp.OptPPTSerializer]; ok {
-			details[wamp.OptPPTSerializer] = val.(string)
-		}
-		if val, ok := msg.Options[wamp.OptPPTCipher]; ok {
-			details[wamp.OptPPTCipher] = val.(string)
-		}
-		if val, ok := msg.Options[wamp.OptPPTKeyId]; ok {
-			details[wamp.OptPPTKeyId] = val.(string)
+		// Every side supports PPT feature. Fill PPT options for caller. A
+		// result with an invalid option cannot be delivered, so the call ends
+		// as if the callee had answered it with this error.
+		if err := pptOptionsToDetails(msg.Options, details); err != nil {
+			d.log.Println("Invalid YIELD from callee", callee, ":", err)
+			d.syncError(callee, &wamp.Error{
+				Type:      wamp.INVOCATION,
+				Request:   msg.Request,
+				Details:   wamp.Dict{},
+				Error:     wamp.ErrInvalidArgument,
+				Arguments: wamp.List{err.Error()},
+			})
+			return false
 		}
 	}
 

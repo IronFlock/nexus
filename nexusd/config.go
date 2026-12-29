@@ -30,6 +30,8 @@ type Config struct {
 		AllowOrigins []string `json:"allow_origins"`
 		// Limit on number of pending messages to send to each client.
 		OutQueueSize int `json:"out_queue_size"`
+		// Maximum message length server can receive. Default = no limit.
+		MaxMsgLen int `json:"max_msg_len"`
 	}
 
 	// RawSocket configuration parameters.

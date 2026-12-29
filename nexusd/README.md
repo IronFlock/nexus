@@ -24,6 +24,7 @@ Annotated config file example:
         "key_file": "",               // to enable secure connections
         "keep_alive": 30,
         "enable_compression": false,
+        "max_msg_len": 0,             // Maximum message length server can receive. Default = no limit.
         "allow_origins": ["*"]        // For CORS checking
     },
     "rawsocket": {

@@ -3,6 +3,7 @@ package transport
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -315,6 +316,11 @@ func (w *websocketPeer) encodeOutbound(msg wamp.Message) ([]byte, error) {
 		}
 		return b, nil
 	}
+	if welcome, ok := msg.(*wamp.Welcome); ok {
+		if c, ok := w.conn.(*recvLimitConn); ok {
+			c.sessionEstablished(welcome.Details)
+		}
+	}
 	return w.serializer.Serialize(msg)
 }
 
@@ -571,6 +577,14 @@ recvLoop:
 	}
 }
 
+// deserialize decodes a message, unless it is over a limit of the connection.
+func (w *websocketPeer) deserialize(b []byte) (wamp.Message, error) {
+	if c, ok := w.conn.(*recvLimitConn); ok {
+		return c.deserialize(w.serializer, b)
+	}
+	return w.serializer.Deserialize(b)
+}
+
 // recvHandler pulls messages from the websocket and pushes them to the read
 // channel.
 func (w *websocketPeer) recvHandler() {
@@ -581,6 +595,15 @@ func (w *websocketPeer) recvHandler() {
 	defer w.conn.Close() //nolint:errcheck
 	for {
 		msgType, b, err := w.conn.ReadMessage()
+		var msg wamp.Message
+		var decodeErr error
+		if err == nil && msgType != websocket.CloseMessage {
+			msg, decodeErr = w.deserialize(b)
+			if errors.As(decodeErr, new(RecvLimitError)) {
+				// Refused, like a message that is too large to be read.
+				err = decodeErr
+			}
+		}
 		if err != nil {
 			select {
 			case <-w.closed:
@@ -619,10 +642,9 @@ func (w *websocketPeer) recvHandler() {
 			return
 		}
 
-		msg, err := w.serializer.Deserialize(b)
-		if err != nil {
+		if decodeErr != nil {
 			// TODO: something more than merely logging?
-			w.log.Println("Cannot deserialize peer message:", err)
+			w.log.Println("Cannot deserialize peer message:", decodeErr)
 			continue
 		}
 		// It is OK for the router to block a client since routing should be
