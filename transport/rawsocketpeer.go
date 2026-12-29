@@ -438,6 +438,10 @@ MsgLoop:
 				return
 			}
 			continue MsgLoop
+		default: // Reserved frame types
+			rs.log.Println("Received frame with reserved type", header[0]&0x07, "closing")
+			_ = rs.conn.Close()
+			return
 		}
 
 		// It is OK for the router to block a client since routing should be

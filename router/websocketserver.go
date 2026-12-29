@@ -109,6 +109,42 @@ type WebsocketServer struct {
 	// client. The default is defaultOutQueueSize.
 	OutQueueSize int
 
+	// RecvLimit is the maximum size, in bytes, of a message the server is
+	// willing to receive. It applies to the expanded size of a compressed
+	// message too. A client that sends a larger message is disconnected with
+	// websocket close code 1009 (message too big). Default is no limit.
+	RecvLimit int
+
+	// HandshakeRecvLimit, when > 0, applies instead of RecvLimit until the
+	// client has its session (WELCOME). Before that a client only sends HELLO
+	// and AUTHENTICATE, which are small. If RecvLimit is smaller, then
+	// RecvLimit applies.
+	HandshakeRecvLimit int
+
+	// RecvValueLimit is the maximum number of values in a message the server is
+	// willing to receive: every number, string, array, map and map key in it
+	// counts, see serialize.LimitedDeserializer. A small message with very many
+	// values takes many times its size in memory once it is decoded. The server
+	// counts them before that, and disconnects a client that sends more in the
+	// same way as for RecvLimit. Default is no limit.
+	RecvValueLimit int
+
+	// HandshakeRecvValueLimit, when > 0, applies instead of RecvValueLimit
+	// until the client has its session, like HandshakeRecvLimit.
+	HandshakeRecvValueLimit int
+
+	// SessionRecvLimits, if set, chooses limits for one session. It is called
+	// when the client gets its session, with the details of WELCOME, such as
+	// authrole. A limit that it returns can only be smaller than RecvLimit or
+	// RecvValueLimit: where both set one, the smaller one applies. It must not
+	// block, or change or keep the details.
+	SessionRecvLimits func(welcome wamp.Dict) transport.RecvLimits
+
+	// RecvLimitExceeded, if set, is called when a client is disconnected
+	// because of one of these limits, with its upgrade request and the limit.
+	// It must not block. If nil, the server logs a line.
+	RecvLimitExceeded func(r *http.Request, err transport.RecvLimitError)
+
 	// TCPSendBufferBytes, when > 0, sets SO_SNDBUF on the underlying TCP
 	// connection right after the WebSocket upgrade. Larger send buffers
 	// reduce the rate at which kernel back-pressure stalls per-subscriber
@@ -386,7 +422,29 @@ func (s *WebsocketServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	s.applyTCPOptions(conn.UnderlyingConn())
 
-	s.handleWebsocket(conn, wamp.Dict{"auth": authDict})
+	transportDetails := wamp.Dict{"auth": authDict}
+	s.handleWebsocket(s.limitRecv(conn, r, transportDetails), transportDetails)
+}
+
+// limitRecv applies the limits for received messages to an upgraded connection.
+func (s *WebsocketServer) limitRecv(conn *websocket.Conn, r *http.Request, transportDetails wamp.Dict) transport.WebsocketConnection { //nolint:lll
+	cfg := transport.RecvLimitConfig{
+		Limits:          transport.RecvLimits{Bytes: s.RecvLimit, Values: s.RecvValueLimit},
+		HandshakeLimits: transport.RecvLimits{Bytes: s.HandshakeRecvLimit, Values: s.HandshakeRecvValueLimit},
+		SessionLimits:   s.SessionRecvLimits,
+	}
+	if max(cfg.Limits.Bytes, cfg.Limits.Values, cfg.HandshakeLimits.Bytes, cfg.HandshakeLimits.Values) <= 0 &&
+		cfg.SessionLimits == nil {
+		return conn
+	}
+	cfg.Exceeded = func(err transport.RecvLimitError) {
+		if s.RecvLimitExceeded != nil {
+			s.RecvLimitExceeded(r, err)
+			return
+		}
+		s.router.Logger().Printf("Received %v, closing (peer %s)", err, peerDescription(conn, transportDetails))
+	}
+	return transport.LimitWebsocketRecv(conn, cfg)
 }
 
 // applyTCPOptions sets the SO_SNDBUF / SO_RCVBUF / TCP_NODELAY socket

@@ -86,11 +86,28 @@ type router struct {
 	closed        bool
 	closeOnce     sync.Once
 
+	// stopLock keeps actionChan open while submit sends to it.
+	stopLock sync.RWMutex
+	stopping bool
+
 	log   stdlog.StdLog
 	debug bool
 
 	stopMemStats    chan struct{}
 	memStatsStopped chan struct{}
+}
+
+// submit runs an action on the router goroutine. It returns false, and does not
+// run the action, if the router is closed. Use it where the router may close at
+// any time, such as when a client attaches.
+func (r *router) submit(action func()) bool {
+	r.stopLock.RLock()
+	defer r.stopLock.RUnlock()
+	if r.stopping {
+		return false
+	}
+	r.actionChan <- action
+	return true
 }
 
 // KillSessionsByAuthid closes every session on realmURI whose authid matches,
@@ -101,15 +118,17 @@ type router struct {
 func (r *router) KillSessionsByAuthid(realmURI wamp.URI, authid string, exclude wamp.ID) int {
 	var realm *realm
 	sync := make(chan struct{})
-	r.actionChan <- func() {
+	if !r.submit(func() {
 		realm = r.realms[realmURI]
 		close(sync)
+	}) {
+		return -1
 	}
 	<-sync
 	if realm == nil {
 		return -1
 	}
-	return realm.killSessionsByDetail("authid", authid, wamp.CloseNormal,
+	return realm.killSessionsFromRouter("authid", authid, wamp.CloseNormal,
 		"superseded by a newer session with the same authid", exclude)
 }
 
@@ -126,9 +145,11 @@ func (r *router) KillSessionsByAuthid(realmURI wamp.URI, authid string, exclude 
 func (r *router) KillSessionsByAuthrole(realmURI wamp.URI, authrole string, reason wamp.URI, message string, exclude wamp.ID) int {
 	var realm *realm
 	sync := make(chan struct{})
-	r.actionChan <- func() {
+	if !r.submit(func() {
 		realm = r.realms[realmURI]
 		close(sync)
+	}) {
+		return -1
 	}
 	<-sync
 	if realm == nil {
@@ -137,7 +158,7 @@ func (r *router) KillSessionsByAuthrole(realmURI wamp.URI, authrole string, reas
 	if reason == "" {
 		reason = wamp.CloseNormal
 	}
-	return realm.killSessionsByDetail("authrole", authrole, reason, message, exclude)
+	return realm.killSessionsFromRouter("authrole", authrole, reason, message, exclude)
 }
 
 // NewRouter creates a WAMP router instance.
@@ -251,11 +272,12 @@ func (r *router) AttachClient(client wamp.Peer, transportDetails wamp.Dict) erro
 	}
 	// Lookup or create realm to attach to.
 	var realm *realm
+	errClosing := errors.New("router is closing, not accepting new clients")
 	sync := make(chan error)
-	r.actionChan <- func() {
+	submitted := r.submit(func() {
 		if r.closed {
 			sendAbort(wamp.ErrSystemShutdown, nil)
-			sync <- errors.New("router is closing, not accepting new clients")
+			sync <- errClosing
 			return
 		}
 		// Realm is a string identifying the realm this session should attach
@@ -285,6 +307,10 @@ func (r *router) AttachClient(client wamp.Peer, transportDetails wamp.Dict) erro
 			r.log.Println("Auto-added realm:", hello.Realm)
 		}
 		sync <- nil
+	})
+	if !submitted {
+		sendAbort(wamp.ErrSystemShutdown, nil)
+		return errClosing
 	}
 	err = <-sync
 	if err != nil {
@@ -378,6 +404,9 @@ func (r *router) Close() {
 			close(done)
 		}
 		<-done
+		r.stopLock.Lock()
+		r.stopping = true
+		r.stopLock.Unlock()
 		close(r.actionChan)
 		if r.stopMemStats != nil {
 			close(r.stopMemStats)

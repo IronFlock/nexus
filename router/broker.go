@@ -251,7 +251,18 @@ func (b *broker) Publish(pub *wamp.Session, msg *wamp.Publish) {
 		}
 
 		// Every side supports PPT feature. Fill PPT options for callee.
-		pptOptionsToDetails(msg.Options, details)
+		if err := pptOptionsToDetails(msg.Options, details); err != nil {
+			if pubAck {
+				b.trySend(pub, &wamp.Error{
+					Type:      msg.MessageType(),
+					Request:   msg.Request,
+					Error:     wamp.ErrInvalidArgument,
+					Arguments: wamp.List{err.Error()},
+					Details:   wamp.Dict{},
+				})
+			}
+			return
+		}
 	}
 
 	excludePub := true

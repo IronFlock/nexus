@@ -23,8 +23,13 @@ What the fork adds on top of upstream:
   in flight completes. `Router.KillSessionsByAuthid` and `KillSessionsByAuthrole` close sessions from Go code.
 - **Router options.** `RealmConfig.AuthorizeUnlocked` lets a slow `Authorizer` run without stalling the realm.
   `RealmConfig.StrictRequestIDs` enforces sequential request IDs (WAMP §5.1.2). Websocket servers expose TCP
-  buffer and Nagle settings. Authenticators can see the target realm URI.
-- **Protocol features.** `force_reregister` and `wamp.session.list_testaments`.
+  buffer and Nagle settings. `WebsocketServer.RecvLimit` bounds the size of a received message, and `RecvValueLimit`
+  the number of values in it, which is counted before the message is decoded. `HandshakeRecvLimit` and
+  `HandshakeRecvValueLimit` set smaller bounds until the client has its session, and `SessionRecvLimits` can choose
+  smaller ones for a session, for example by its role. Authenticators can see the target realm URI.
+- **Protocol features.** `force_reregister` and `wamp.session.list_testaments`. The dealer copies one CALL option it
+  does not use itself, the dictionary `x_ironflock_trace`, into the INVOCATION details. Any caller can set it, so a
+  router whose callees trust it needs an `Authorizer` that removes it from every session that may not.
 - **Robustness fixes.** Slow callers no longer block callees. Websocket frame writes have a deadline. Nothing is
   sent on a session after its GOODBYE, and `Close()` flushes queued frames up to the GOODBYE. Realm shutdown runs
   in order. Peer `Close` is idempotent. Several goroutine leaks are fixed. Progressive payload transport (PPT)

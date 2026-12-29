@@ -852,24 +852,17 @@ func (r *realm) authClient(sid wamp.ID, client wamp.Peer, details wamp.Dict) (*w
 }
 
 // getAuthenticator finds the first authenticator registered for the methods.
-func (r *realm) getAuthenticator(methods []string) (auth auth.Authenticator, authMethod string) {
-	sync := make(chan struct{})
-	r.actionChan <- func() {
-		// Iterate through the methods and see if there is an Authenticator for
-		// the method.
-		if len(r.authenticators) != 0 {
-			for _, method := range methods {
-				if a, ok := r.authenticators[method]; ok {
-					auth = a
-					authMethod = method
-					break
-				}
-			}
+//
+// The authenticators do not change once the realm exists, so they are read
+// without the realm goroutine. The realm may close while a client joins, and
+// then that goroutine is gone.
+func (r *realm) getAuthenticator(methods []string) (auth.Authenticator, string) {
+	for _, method := range methods {
+		if a, ok := r.authenticators[method]; ok {
+			return a, method
 		}
-		close(sync)
 	}
-	<-sync
-	return
+	return nil, ""
 }
 
 func (r *realm) registerMetaProcedure(procedure wamp.URI, f func(*wamp.Invocation) wamp.Message) {
@@ -1258,6 +1251,11 @@ func (r *realm) testamentAdd(msg *wamp.Invocation) wamp.Message {
 	if !ok {
 		options = wamp.Dict{}
 	}
+	// The meta session publishes the testament, and it does not support the
+	// payload passthru mode.
+	if pptScheme, _ := options[wamp.OptPPTScheme].(string); pptScheme != "" {
+		return makeError(msg.Request, wamp.ErrFeatureNotSupported)
+	}
 	scope, ok := wamp.AsString(msg.ArgumentsKw["scope"])
 	if !ok || scope == "" {
 		scope = destroyedScope
@@ -1397,7 +1395,9 @@ func (r *realm) cleanSessionDetails(details wamp.Dict) wamp.Dict {
 			}
 		}
 	} else {
-		clean = details
+		// A copy, because the details can still be modified while the result
+		// is on its way to a client.
+		clean = maps.Clone(details)
 	}
 
 	// If there is no transport detail, all done.
@@ -1410,12 +1410,6 @@ func (r *realm) cleanSessionDetails(details wamp.Dict) wamp.Dict {
 	authDict := wamp.DictChild(transDict, "auth")
 	if authDict == nil {
 		return clean
-	}
-
-	// If a copy was not previously needed, it is now.
-	if !r.metaStrict {
-		clean = make(wamp.Dict, len(details))
-		maps.Copy(clean, details)
 	}
 
 	// If details.transport.auth exists, then provide version of transport
@@ -1475,6 +1469,19 @@ func (r *realm) killSession(sid wamp.ID, reason wamp.URI, message string) error 
 		close(errChan)
 	}
 	return <-errChan
+}
+
+// killSessionsFromRouter is killSessionsByDetail for callers outside the realm.
+// They are not waited for when the realm closes, so hold closeLock to keep the
+// realm goroutine running until the sessions are closed. Returns -1 if the
+// realm is closed.
+func (r *realm) killSessionsFromRouter(key, value string, reason wamp.URI, message string, exclude wamp.ID) int {
+	r.closeLock.Lock()
+	defer r.closeLock.Unlock()
+	if r.closed {
+		return -1
+	}
+	return r.killSessionsByDetail(key, value, reason, message, exclude)
 }
 
 // killSessionsByDetail closes all sessions that have a session detail that

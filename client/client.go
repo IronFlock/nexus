@@ -239,11 +239,26 @@ func unpackPPTPayload(details wamp.Dict, args wamp.List, kwargs wamp.Dict) (wamp
 	if err != nil {
 		return nil, nil, err
 	}
-	var payload wamp.PassthruPayload
+	return decodePPTPayload(serializer, bin)
+}
+
+// decodePPTPayload decodes a serialized wamp.PassthruPayload. It is decoded as
+// a dictionary, not into the struct, so that the limits of the decoder apply to
+// all of it.
+func decodePPTPayload(serializer serialize.Serializer, bin []byte) (wamp.List, wamp.Dict, error) {
+	var payload map[string]any
 	if err := serializer.DeserializeDataItem(bin, &payload); err != nil {
 		return nil, nil, ErrSerialization
 	}
-	return payload.Arguments, payload.ArgumentsKw, nil
+	args, ok := payload["args"].([]any)
+	if !ok && payload["args"] != nil {
+		return nil, nil, ErrSerialization
+	}
+	kwargs, ok := payload["kwargs"].(map[string]any)
+	if !ok && payload["kwargs"] != nil {
+		return nil, nil, ErrSerialization
+	}
+	return args, kwargs, nil
 }
 
 // Preparing End-2-End Encrypted Payload
@@ -276,7 +291,8 @@ func packE2EEPayload(options wamp.Dict, args wamp.List, kwargs wamp.Dict) (wamp.
 
 func unpackE2EEPayload(details wamp.Dict, args wamp.List) (wamp.List, wamp.Dict, error) {
 	var serializer serialize.Serializer
-	pptSerializer, ok := E2eeSerializers[details[wamp.OptPPTSerializer].(string)]
+	pptSerializerStr, _ := details[wamp.OptPPTSerializer].(string)
+	pptSerializer, ok := E2eeSerializers[pptSerializerStr]
 	if !ok {
 		return nil, nil, ErrPPTSerializerInvalid
 	}
@@ -288,12 +304,14 @@ func unpackE2EEPayload(details wamp.Dict, args wamp.List) (wamp.List, wamp.Dict,
 		// In future should be extended with FlatBuffers
 	}
 
-	var payloadTyped wamp.PassthruPayload
-	if err := serializer.DeserializeDataItem(args[0].([]byte), &payloadTyped); err != nil {
+	if len(args) == 0 {
 		return nil, nil, ErrSerialization
 	}
-
-	return payloadTyped.Arguments, payloadTyped.ArgumentsKw, nil
+	bin, err := pptPayloadBytes(args[0])
+	if err != nil {
+		return nil, nil, err
+	}
+	return decodePPTPayload(serializer, bin)
 }
 
 // NewClient takes a connected Peer, joins the realm specified in cfg, and if
